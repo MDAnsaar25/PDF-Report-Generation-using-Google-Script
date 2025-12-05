@@ -1,0 +1,176 @@
+// ---------------- CONFIG ----------------
+const SHEET_NAME = "Sheet Name from which the mail to be sent";
+const DEFAULT_FOLDER_ID = "Google Drive Folder ID";
+const TEACHER_NAME_HEADER = "Teacher Name";
+const TEACHER_ID_HEADER = "Teacher ID";
+const STUDENT_ID_HEADER = "Student ID";
+const PARAMS_ROW_INDEX = 1;
+const HEADER_ROW_INDEX = 1;
+// ---------------- end CONFIG ----------------
+
+
+/**
+ * Run this to create reports where parameters (row1) appear first,
+ * then Class 1 table (row2 values), Class 2 table (row3 values), etc.
+ * Groups by StudentID + TeacherID to decide which rows go in a report.
+ */
+function generateReports_rowPerTable() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName(SHEET_NAME);
+  if (!sheet) throw new Error("Sheet '" + SHEET_NAME + "' not found.");
+
+  // log sheet
+  let log = ss.getSheetByName("PDF_PARAMS");
+  if (!log) log = ss.insertSheet("PDF_PARAMS", 0);
+  if (log.getLastRow() === 0) log.getRange(1,1,1,6).setValues([["Teacher","TeacherID","StudentID","Rows Combined","Status","PDF URL"]]);
+
+  const lastRow = sheet.getLastRow();
+  const lastCol = sheet.getLastColumn();
+  if (lastRow < 2) { Logger.log("No data rows."); return; }
+
+  // Read header + params
+  const headerRowRaw = sheet.getRange(HEADER_ROW_INDEX, 1, 1, lastCol).getValues()[0];
+  let headers = headerRowRaw.map(h => (h === null || h === undefined) ? "" : h.toString().trim());
+  if (headers.length === 1 && headers[0].indexOf("\t") !== -1) headers = headers[0].split("\t").map(s=>s.trim());
+  const paramsRaw = sheet.getRange(PARAMS_ROW_INDEX, 1, 1, lastCol).getValues()[0];
+  const paramsRow = paramsRaw.map(v => (v === null || v === undefined) ? "" : v.toString());
+
+  // column indices (0-based)
+  const idxTeacherName = findHeaderIndex(headers, TEACHER_NAME_HEADER);
+  const idxTeacherId = findHeaderIndex(headers, TEACHER_ID_HEADER);
+  const idxStudentId = findHeaderIndex(headers, STUDENT_ID_HEADER);
+
+  // read data rows
+  const dataStart = Math.max(HEADER_ROW_INDEX, PARAMS_ROW_INDEX) + 1;
+  const dataRaw = sheet.getRange(dataStart, 1, lastRow - dataStart + 1, lastCol).getValues();
+
+  // group by StudentID || TeacherID preserving order
+  const groups = {};
+  const order = [];
+  for (let i = 0; i < dataRaw.length; i++) {
+    const raw = dataRaw[i];
+    const isBlank = raw.every(c => c === "" || c === null || c === undefined);
+    if (isBlank) continue;
+    const row = raw.map(c => (c === null || c === undefined) ? "" : c.toString());
+    const studentId = (idxStudentId >= 0 ? (row[idxStudentId] || "") : "");
+    const teacherId = (idxTeacherId >= 0 ? (row[idxTeacherId] || "") : "");
+    const teacherName = (idxTeacherName >= 0 ? (row[idxTeacherName] || "") : "Unknown");
+
+    const key = (studentId || "noStudent") + "||" + (teacherId || "noTeacher");
+    if (!groups[key]) { groups[key] = { studentId, teacherId, teacherName, rows: [], values: [] }; order.push(key); }
+    groups[key].rows.push(dataStart + i);
+    groups[key].values.push(row);
+  }
+
+  // create PDFs
+  let logRow = log.getLastRow() + 1;
+  for (const key of order) {
+    const g = groups[key];
+    try {
+      const pdfFile = buildPdf_rowPerTable(g, headers, paramsRow, DEFAULT_FOLDER_ID);
+      log.getRange(logRow,1,1,6).setValues([[ g.teacherName, g.teacherId, g.studentId, g.rows.join(", "), "PDF Created", pdfFile.getUrl() ]]);
+      logRow++;
+      Logger.log("Created PDF: " + pdfFile.getUrl());
+    } catch (e) {
+      log.getRange(logRow,1,1,6).setValues([[ g.teacherName, g.teacherId, g.studentId, g.rows.join(", "), "Error: " + e.message, "" ]]);
+      logRow++;
+      Logger.log("Error creating PDF for group " + key + ": " + e.message);
+    }
+  }
+
+  Logger.log("All done.");
+}
+
+
+// helper: find header index (0-based) or -1
+function findHeaderIndex(headers, ...names) {
+  const lowered = headers.map(h => (h || "").toString().trim().toLowerCase());
+  for (const n of names) {
+    if (!n) continue;
+    const low = n.toString().trim().toLowerCase();
+    const idx = lowered.indexOf(low);
+    if (idx !== -1) return idx;
+  }
+  // fuzzy contain match
+  for (const n of names) {
+    const low = n.toString().trim().toLowerCase();
+    for (let i=0;i<lowered.length;i++){
+      if (lowered[i].indexOf(low) !== -1) return i;
+    }
+  }
+  return -1;
+}
+
+
+// core: build doc where parameters table first, then each class as its own full two-col table
+function buildPdf_rowPerTable(group, headers, paramsRow, folderId) {
+  const now = new Date();
+  const stamp = Utilities.formatDate(now, Session.getScriptTimeZone() || "GMT+5:30", "yyyy-MM-dd_HH-mm-ss");
+  const genStamp = Utilities.formatDate(now, Session.getScriptTimeZone() || "GMT+5:30", "yyyy-MM-dd HH:mm:ss");
+
+  const teacherName = group.teacherName || ("Teacher_" + (group.teacherId || "unknown"));
+  const studentId = group.studentId || "";
+
+  // Create Document
+  const doc = DocumentApp.create(`${teacherName}_S${studentId}_Report_temp`);
+  const body = doc.getBody();
+
+  // Title & teacher
+  body.appendParagraph("Audit Report").setHeading(DocumentApp.ParagraphHeading.TITLE);
+  body.appendParagraph("Teacher: " + teacherName).setHeading(DocumentApp.ParagraphHeading.HEADING1);
+
+  // === Parameters table (row 1) ===
+  //body.appendParagraph("Parameters").setHeading(DocumentApp.ParagraphHeading.HEADING2);
+  //const paramsTable = body.appendTable();
+  // create each header/value as its own row (label | value)
+  //for (let c = 0; c < headers.length; c++) {
+    //const label = headers[c] || (`Col${c+1}`);
+    //const val = paramsRow[c] || "";
+    //const r = paramsTable.appendTableRow();
+    //r.appendTableCell(String(label));
+    //r.appendTableCell(String(val));
+  //}
+  //body.appendParagraph("");
+
+  // === Now: for each class (original sheet row) create a full two-column table ===
+  for (let i = 0; i < group.values.length; i++) {
+    const rowVals = group.values[i];
+
+    // Class header (single-row table as bold-ish header)
+    const classHeaderTbl = body.appendTable();
+    const hr = classHeaderTbl.appendTableRow();
+    hr.appendTableCell("Class " + (i + 1));
+    hr.appendTableCell(""); // right cell empty for header line
+
+    // Full details table (one label|value per header)
+    const classTbl = body.appendTable();
+    for (let c = 0; c < headers.length; c++) {
+      const label = headers[c] || (`Col${c+1}`);
+      const val = (rowVals[c] !== undefined && rowVals[c] !== null) ? rowVals[c].toString() : "";
+      const r = classTbl.appendTableRow();
+      r.appendTableCell(String(label));
+      r.appendTableCell(String(val));
+    }
+
+    body.appendParagraph(""); // spacing between class tables
+  }
+
+  // Footer timestamp
+  body.appendParagraph("Generated on: " + genStamp).setItalic(true);
+
+  doc.saveAndClose();
+
+  // Export to PDF & upload
+  const safeTeacher = (teacherName || "Teacher").replace(/[\/\\:*?"<>|]/g,'');
+  const safeStudent = (studentId || "Student").toString().replace(/[\/\\:*?"<>|]/g,'');
+  const pdfName = `${safeTeacher}_T${group.teacherId || "X"}_S${safeStudent}_Report_${stamp}.pdf`;
+
+  const docFile = DriveApp.getFileById(doc.getId());
+  const pdfBlob = docFile.getAs("application/pdf").setName(pdfName);
+  const folder = DriveApp.getFolderById(folderId || DEFAULT_FOLDER_ID);
+  const pdfFile = folder.createFile(pdfBlob);
+
+  // cleanup temporary doc
+  docFile.setTrashed(true);
+  return pdfFile;
+}
